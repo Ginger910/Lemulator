@@ -1,12 +1,13 @@
 package com.ncorti.kotlin.template.app
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.Spinner
-import android.widget.ArrayAdapter
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,7 +25,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var versionSpinner: Spinner
     private lateinit var startButton: Button
-    private var readyImageFile: File? = null
+    private lateinit var openScreenButton: Button
+
+    private var readySystemImg: File? = null
+    private var readyKernelImg: File? = null
+    private var qemuProcess: Process? = null
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -35,45 +40,56 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Строим интерфейс прямо в коде без лишних XML-файлов
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 64, 48, 48)
         }
 
         val title = TextView(this).apply {
-            text = "Lemulator — Менеджер систем"
-            textSize = 22f
+            text = "Lemulator ARM64 — Эмулятор Android"
+            textSize = 21f
             setPadding(0, 0, 0, 32)
         }
 
         val versions = arrayOf(
-            "Android 1.0 – 4.4 (512 МБ ОЗУ, Std VGA)",
-            "Android 5.0 – 6.0 (2048 МБ ОЗУ, Virtio)",
-            "Android 7.0+ [Задел] (3072 МБ ОЗУ, Virtio-GPU)"
+            "Android 1.0 – 4.4 (ARMv7 Cortex-A15, 512 МБ ОЗУ)",
+            "Android 5.0 – 6.0 (ARM64 Cortex-A57, 2048 МБ ОЗУ)",
+            "Android 7.0+ [Задел] (ARM64 Max, 3072 МБ ОЗУ)"
         )
         versionSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, versions)
         }
 
         val importButton = Button(this).apply {
-            text = "1. Выбрать образ (.img или .zip)"
+            text = "1. Выбрать прошивку (.img или .zip)"
             setOnClickListener {
                 filePicker.launch(arrayOf("*/*"))
             }
         }
 
         statusText = TextView(this).apply {
-            text = "Образ не выбран"
+            text = "Ожидание образа (.img / .zip)..."
             textSize = 15f
             setPadding(0, 24, 0, 24)
         }
 
         startButton = Button(this).apply {
-            text = "2. Запустить систему"
+            text = "2. Запустить ядро QEMU ARM64"
             isEnabled = false
             setOnClickListener {
-                launchQemuEngine()
+                launchQemuArm()
+            }
+        }
+
+        openScreenButton = Button(this).apply {
+            text = "3. Открыть экран (VNC 127.0.0.1:5901)"
+            isEnabled = false
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("vnc://127.0.0.1:5901")))
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Установите любой VNC Viewer и подключитесь к 127.0.0.1:5901", Toast.LENGTH_LONG).show()
+                }
             }
         }
 
@@ -82,6 +98,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(importButton)
         layout.addView(statusText)
         layout.addView(startButton)
+        layout.addView(openScreenButton)
 
         setContentView(layout)
     }
@@ -89,11 +106,11 @@ class MainActivity : AppCompatActivity() {
     private fun importSelectedFile(uri: Uri) {
         val fileName = getFileName(uri) ?: "image.img"
         if (!fileName.endsWith(".img", true) && !fileName.endsWith(".zip", true)) {
-            Toast.makeText(this, "Выберите файл .img или .zip!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Нужен файл .img или .zip!", Toast.LENGTH_LONG).show()
             return
         }
 
-        statusText.text = "Импорт и распаковка $fileName..."
+        statusText.text = "Распаковка и анализ $fileName..."
         startButton.isEnabled = false
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -102,19 +119,23 @@ class MainActivity : AppCompatActivity() {
                 mkdirs()
             }
 
-            val resultFile: File? = if (fileName.endsWith(".zip", true)) {
-                unzipAndFindImg(uri, vmDir)
+            readySystemImg = null
+            readyKernelImg = null
+
+            if (fileName.endsWith(".zip", true)) {
+                unzipAndScan(uri, vmDir)
             } else {
-                copyFile(uri, File(vmDir, fileName))
+                readySystemImg = copyFile(uri, File(vmDir, fileName))
             }
 
             withContext(Dispatchers.Main) {
-                if (resultFile != null && resultFile.exists()) {
-                    readyImageFile = resultFile
-                    statusText.text = "Готово к запуску: ${resultFile.name} (${resultFile.length() / (1024 * 1024)} МБ)"
+                val sys = readySystemImg
+                if (sys != null && sys.exists()) {
+                    val kernelInfo = if (readyKernelImg != null) "\nЯдро/Boot: ${readyKernelImg!!.name}" else "\nЯдро: встроенное/не найдено"
+                    statusText.text = "Готово: ${sys.name} (${sys.length() / (1024 * 1024)} МБ)$kernelInfo"
                     startButton.isEnabled = true
                 } else {
-                    statusText.text = "Ошибка: внутри .zip не найден .img файл"
+                    statusText.text = "Ошибка: не найден .img файл внутри архива"
                 }
             }
         }
@@ -131,18 +152,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun unzipAndFindImg(uri: Uri, destDir: File): File? {
-        var foundImg: File? = null
-        return try {
+    private fun unzipAndScan(uri: Uri, destDir: File) {
+        try {
             contentResolver.openInputStream(uri)?.use { input ->
                 ZipInputStream(input).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
                         if (!entry.isDirectory) {
-                            val outFile = File(destDir, File(entry.name).name)
+                            val name = File(entry.name).name
+                            val outFile = File(destDir, name)
                             FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
-                            if (outFile.name.endsWith(".img", true)) {
-                                foundImg = outFile
+
+                            if (name.equals("boot.img", true) || name.contains("zImage", true) || name.equals("Image", true)) {
+                                readyKernelImg = outFile
+                            } else if (name.endsWith(".img", true)) {
+                                if (readySystemImg == null || outFile.length() > readySystemImg!!.length()) {
+                                    readySystemImg = outFile
+                                }
                             }
                         }
                         zis.closeEntry()
@@ -150,9 +176,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            foundImg
-        } catch (e: Exception) {
-            null
+        } catch (_: Exception) {
         }
     }
 
@@ -166,35 +190,60 @@ class MainActivity : AppCompatActivity() {
         return uri.lastPathSegment
     }
 
-    private fun launchQemuEngine() {
-        val img = readyImageFile ?: return
+    private fun launchQemuArm() {
+        val sysImg = readySystemImg ?: return
         val nativeDir = applicationInfo.nativeLibraryDir
-        val qemuBin = File(nativeDir, "libqemu-system-x86_64.so")
+        val qemuBin = File(nativeDir, "libqemu-system-aarch64.so")
 
         if (!qemuBin.exists()) {
-            statusText.text = "Ядро QEMU не найдено!\nДобавьте libqemu-system-x86_64.so в jniLibs/arm64-v8a"
+            statusText.text = "Ошибка: libqemu-system-aarch64.so не найден в $nativeDir"
             return
         }
 
-        val isAndroid6Plus = versionSpinner.selectedItemPosition >= 1
-        val ram = if (isAndroid6Plus) "2048" else "512"
-        val vga = if (isAndroid6Plus) "virtio" else "std"
+        qemuProcess?.destroy()
 
-        val cmd = listOf(
+        val profile = versionSpinner.selectedItemPosition
+        val cpu = when (profile) {
+            0 -> "cortex-a15"
+            1 -> "cortex-a57"
+            else -> "max"
+        }
+        val ram = when (profile) {
+            0 -> "512"
+            1 -> "2048"
+            else -> "3072"
+        }
+
+        val cmd = mutableListOf(
             qemuBin.absolutePath,
+            "-M", "virt",
+            "-cpu", cpu,
             "-m", ram,
-            "-drive", "file=${img.absolutePath},format=raw",
-            "-vga", vga,
+            "-smp", "2",
+            "-drive", "file=${sysImg.absolutePath},format=raw,if=virtio",
+            "-device", "virtio-gpu-pci",
             "-vnc", "127.0.0.1:1"
         )
+
+        readyKernelImg?.let { kernel ->
+            cmd.addAll(listOf("-kernel", kernel.absolutePath))
+        }
 
         try {
             val pb = ProcessBuilder(cmd)
             pb.environment()["LD_LIBRARY_PATH"] = nativeDir
-            pb.start()
-            statusText.text = "QEMU запущен! VNC сервер: 127.0.0.1:5901"
+            pb.redirectErrorStream(true)
+            qemuProcess = pb.start()
+
+            statusText.text = "Ядро QEMU ARM64 запущено ($cpu, $ram МБ ОЗУ)!\nНажмите кнопку 3 для просмотра экрана."
+            openScreenButton.isEnabled = true
         } catch (e: Exception) {
-            statusText.text = "Ошибка запуска ядра: ${e.message}"
+            statusText.text = "Сбой запуска QEMU: ${e.message}"
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        qemuProcess?.destroy()
     }
 }
