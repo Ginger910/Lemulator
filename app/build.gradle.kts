@@ -10,10 +10,7 @@ val APP_VERSION_NAME : String by project
 val APP_VERSION_CODE : String by project
 val APP_ID : String by project
 
-android {packaging {
-    jniLibs {
-        useLegacyPackaging = true
-    }
+android {
     compileSdk = libs.versions.compile.sdk.version.get().toInt()
     compileSdkMinor = 1
 
