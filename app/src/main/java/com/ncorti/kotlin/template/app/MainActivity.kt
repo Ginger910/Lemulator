@@ -190,14 +190,31 @@ class MainActivity : AppCompatActivity() {
         return uri.lastPathSegment
     }
 
-    private fun launchQemuArm() {
+        private fun launchQemuArm() {
         val sysImg = readySystemImg ?: return
-        val nativeDir = applicationInfo.nativeLibraryDir
-        val qemuBin = File(nativeDir, "libqemu-system-aarch64.so")
+        val binDir = File(filesDir, "qemu_bin").apply { mkdirs() }
+        val qemuBin = File(binDir, "libqemu-system-aarch64.so")
 
         if (!qemuBin.exists()) {
-            statusText.text = "Ошибка: libqemu-system-aarch64.so не найден в $nativeDir"
-            return
+            statusText.text = "Извлечение ядра QEMU из APK..."
+            try {
+                java.util.zip.ZipFile(applicationInfo.sourceDir).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.name.startsWith("lib/arm64-v8a/") && entry.name.endsWith(".so")) {
+                            val outFile = File(binDir, File(entry.name).name)
+                            zip.getInputStream(entry).use { input ->
+                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                            }
+                            outFile.setExecutable(true, false)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                statusText.text = "Ошибка извлечения: ${e.message}"
+                return
+            }
         }
 
         qemuProcess?.destroy()
@@ -231,7 +248,7 @@ class MainActivity : AppCompatActivity() {
 
         try {
             val pb = ProcessBuilder(cmd)
-            pb.environment()["LD_LIBRARY_PATH"] = nativeDir
+            pb.environment()["LD_LIBRARY_PATH"] = binDir.absolutePath
             pb.redirectErrorStream(true)
             qemuProcess = pb.start()
 
